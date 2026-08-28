@@ -124,58 +124,90 @@ def reverse_geocode_with_retries(lng, lat, url, timeout=10, max_retries=3, initi
     return "REQUEST_ERROR"
 
 
-def process_uploaded_file(input_path: str, output_path: str,
-                          api_url: str,
-                          timeout: int = 10,
-                          max_workers: int = 4,
-                          max_retries: int = 3,
-                          interval: float = 0):
-    wb = openpyxl.load_workbook(input_path)
-    ws = wb.active
-    headers = [cell.value for cell in ws[1]]
-    try:
-        lng_col = headers.index("wgs84Lng") + 1
-        lat_col = headers.index("wgs84Lat") + 1
-    except ValueError:
-        raise RuntimeError("缺少 wgs84Lng 或 wgs84Lat 列")
-    try:
-        res_col = headers.index("geocoded_address") + 1
-    except ValueError:
-        res_col = ws.max_column + 1
-        ws.cell(row=1, column=res_col, value="geocoded_address")
+def fetch_track_history(device_id: Optional[int] = None, device_number: Optional[str] = None,
+                        start_time: str = None, end_time: str = None, timeout: int = 10) -> List[Dict[str, Any]]:
+    """Fetch track history using the platform API, supports pagination and flexible data shapes."""
+    if not start_time or not end_time:
+        return []
+    all_tracks: List[Dict[str, Any]] = []
+    page_number = 1
+    page_size = 500
+    track_url = getattr(settings, "API_BASE_URL", "") + "/vms/vehicle/trajectory/query"
+    while True:
+        payload: Dict[str, Any] = {
+            "startTime": start_time,
+            "endTime": end_time,
+            "pageInfo": {"number": page_number, "size": page_size}
+        }
+        if device_id is not None:
+            payload["deviceId"] = device_id
+        if device_number:
+            payload["deviceNumber"] = device_number
+        try:
+            resp = global_session.post(track_url, json=payload, timeout=timeout)
+            resp.raise_for_status()
+            data = resp.json()
+            if data.get("success") or data.get("code") == 200:
+                raw = data.get("data")
+                if isinstance(raw, list):
+                    tracks = raw
+                elif isinstance(raw, dict):
+                    for k in ("list", "rows", "records", "items", "data"):
+                        if k in raw and isinstance(raw[k], list):
+                            tracks = raw[k]
+                            break
+                    else:
+                        tracks = []
+                else:
+                    tracks = []
+                if not tracks:
+                    break
+                all_tracks.extend(tracks)
+                page_number += 1
+                if len(tracks) < page_size:
+                    break
+            else:
+                break
+        except Exception:
+            logger.exception("fetch_track_history failed")
+            break
+    return all_tracks
+
+
+def fetch_then_geocode(device_id: Optional[int], device_number: Optional[str], start_time: str, end_time: str,
+                       max_workers: int = 4, max_retries: int = 3, interval: float = 0.0, timeout: int = 10) -> List[Dict[str, Any]]:
+    """Fetch tracks then concurrently reverse-geocode them. Returns the list of tracks with 'geocoded_address'."""
+    tracks = fetch_track_history(device_id=device_id, device_number=device_number, start_time=start_time, end_time=end_time, timeout=timeout)
     tasks = []
-    for r in range(2, ws.max_row + 1):
-        lng = ws.cell(row=r, column=lng_col).value
-        lat = ws.cell(row=r, column=lat_col).value
-        cur_addr = ws.cell(row=r, column=res_col).value
+    for idx, track in enumerate(tracks):
+        lng = track.get("wgs84Lng") or track.get("longitude") or track.get("lon")
+        lat = track.get("wgs84Lat") or track.get("latitude") or track.get("lat")
         if lng is None or lat is None:
-            ws.cell(row=r, column=res_col, value="无坐标数据")
+            track["geocoded_address"] = "无坐标数据"
             continue
         key = normalize_coord(lng, lat)
-        if cur_addr:
-            with cache_lock:
-                address_cache[key] = cur_addr
-        else:
-            with cache_lock:
-                if key in address_cache:
-                    ws.cell(row=r, column=res_col, value=address_cache[key])
-                else:
-                    tasks.append((r, lng, lat, key))
+        with cache_lock:
+            if key in address_cache:
+                track["geocoded_address"] = address_cache[key]
+            else:
+                tasks.append((idx, lng, lat, key))
     total = len(tasks)
     if total > 0:
         from concurrent.futures import ThreadPoolExecutor, as_completed
-        def worker(task):
-            r, lng, lat, key = task
-            addr = reverse_geocode_with_retries(lng, lat, api_url, timeout, max_retries)
+        def worker(t):
+            idx, lng, lat, key = t
+            addr = reverse_geocode_with_retries(lng, lat, getattr(settings, "API_BASE_URL", "") + getattr(settings, "API_GEOCODE_PATH", "/vms/tianditu/reverseGeocoder"), timeout=timeout, max_retries=max_retries)
             with cache_lock:
                 address_cache[key] = addr
             if interval and interval > 0:
                 time.sleep(interval)
-            return r, addr
+            return idx, addr
         with ThreadPoolExecutor(max_workers=max_workers) as ex:
             futures = [ex.submit(worker, t) for t in tasks]
             for fut in as_completed(futures):
-                r, addr = fut.result()
-                ws.cell(row=r, column=res_col, value=addr)
-    wb.save(output_path)
-    return output_path
+                try:
+                    idx, addr = fut.result()
+                    tracks[idx]["geocoded_address"] = addr
+                except Exception:
+                    logger.exception("geocode worker failed")
+    return tracks
